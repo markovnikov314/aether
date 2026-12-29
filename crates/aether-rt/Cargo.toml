@@ -1,0 +1,12 @@
+[package]
+name = "aether-rt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aether-format = { path = "../aether-format" }
+bytemuck.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
