@@ -2,6 +2,7 @@
 
 mod bakeoff;
 mod glimmer_runner;
+mod server;
 
 use aether_format::{gguf::GgufFile, safetensors::SafetensorsStore};
 use aether_rt::MetalContext;
@@ -244,6 +245,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             Ok(())
         }
+        Some("serve") => {
+            let mut host = "127.0.0.1".to_string();
+            let mut port = 8000u16;
+            let mut model_dir = default_model_path("AETHER_MODEL_DIR", "Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit");
+            let mut draft_dir: Option<String> = Some(default_model_path("AETHER_DRAFT_DIR", "Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit"));
+            let mut model_name: Option<String> = None;
+            let mut max_seq = 32768usize;
+            let mut opts = glimmer_runner::DecodeOpts::default();
+            let mut api_key: Option<String> = env::var("AETHER_API_KEY").ok().filter(|s| !s.is_empty());
+            let mut prefix_cache = true;
+            let mut prefix_cache_dir: Option<PathBuf> = None;
+            let mut prefix_ram_mb = 2048usize;
+            let mut prefix_disk_mb = 4096usize;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--host" => { host = next_arg(&args, &mut i, "--host")?.to_string(); }
+                    "--port" => { port = next_arg(&args, &mut i, "--port")?.parse()?; }
+                    "--model" => { model_dir = next_arg(&args, &mut i, "--model")?.to_string(); }
+                    "--draft" => { draft_dir = Some(next_arg(&args, &mut i, "--draft")?.to_string()); }
+                    "--no-draft" => { draft_dir = None; }
+                    "--model-name" => { model_name = Some(next_arg(&args, &mut i, "--model-name")?.to_string()); }
+                    "--max-seq" => { max_seq = next_arg(&args, &mut i, "--max-seq")?.parse()?; }
+                    "--api-key" => { api_key = Some(next_arg(&args, &mut i, "--api-key")?.to_string()); }
+                    "--no-prefix-cache" => { prefix_cache = false; }
+                    "--prefix-cache-dir" => { prefix_cache = true; prefix_cache_dir = Some(PathBuf::from(next_arg(&args, &mut i, "--prefix-cache-dir")?)); }
+                    "--prefix-ram-mb" => { prefix_ram_mb = next_arg(&args, &mut i, "--prefix-ram-mb")?.parse()?; }
+                    "--prefix-disk-mb" => { prefix_disk_mb = next_arg(&args, &mut i, "--prefix-disk-mb")?.parse()?; }
+                    "--tree-nodes" => { opts.tree_nodes = next_arg(&args, &mut i, "--tree-nodes")?.parse()?; }
+                    "--min-chain" => { opts.min_chain = next_arg(&args, &mut i, "--min-chain")?.parse()?; }
+                    "--chain-boost" => { opts.chain_boost = next_arg(&args, &mut i, "--chain-boost")?.parse()?; }
+                    "--branch-thresh" => { opts.branch_thresh = next_arg(&args, &mut i, "--branch-thresh")?.parse()?; }
+                    "--no-multihop" => { opts.multihop = false; }
+                    "--no-suffix" => { opts.suffix_hybrid = false; }
+                    "--int8-decode" => { opts.int8_decode = true; }
+                    other => return Err(format!("unknown flag: {other}").into()),
+                }
+                i += 1;
+            }
+            server::run_serve(server::ServeConfig {
+                host,
+                port,
+                model_dir,
+                draft_dir,
+                model_name,
+                max_seq,
+                opts,
+                api_key,
+                prefix_cache,
+                prefix_cache_dir,
+                prefix_ram_mb,
+                prefix_disk_mb,
+            })
+        }
         Some("bench-jsonl") => {
             let mut model_dir = default_model_path("AETHER_MODEL_DIR", "Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit");
             let mut draft_dir: Option<String> = Some(default_model_path("AETHER_DRAFT_DIR", "Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit"));
@@ -327,12 +382,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             println!("AETHER v0.1.0 — Lightweight Apple Silicon LLM Inference Engine");
             println!("Usage:");
+            println!("  aether serve [--host H] [--port P] [--model M] [--draft D] [--max-seq S] [--api-key K] [--prefix-cache-dir DIR]");
+            println!("  aether run [--model M] [--draft D] --prompt P [--max-tokens N] [--max-seq S] [--temp T] [--prefix-cache]");
             println!("  aether info                         Show Metal 4.1 device info & GEMV smoke test");
             println!("  aether inspect <path>               Bounds-checked inspect of MLX Safetensors or GGUF v3");
-            println!("  aether bakeoff                      Run Apple Silicon Metal 4.1 kernel micro-benchmarks");
-            println!("  aether run [--model M] [--draft D] --prompt P [--max-tokens N] [--max-seq S] [--temp T] [--prefix-cache]");
             println!("  aether bench glimmer [--model M] [--draft D] [--no-draft] [--max-tokens N] [--temp T]");
             println!("  aether bench-jsonl [--model M] [--draft D] [--max-seq S] [--prefix-cache] [--prefix-cache-dir DIR]");
+            println!("  aether bakeoff                      Run Apple Silicon Metal 4.1 kernel micro-benchmarks");
             Ok(())
         }
     }

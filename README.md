@@ -13,7 +13,8 @@ AETHER compiles into a single **`3.1 MB` native binary** (`933 KB` Metal shader 
 - **D-Sharded Direct-Tensor FlashAttention**: Streams `K` and `V` directly from device tensors into Metal 4 cooperative matrix instructions with zero K/V threadgroup copies, lazy row rescaling, fused output-gate epilogues, and modulo-safe sliding-window ring wrap (`17–18 TFLOPS` on M6).
 - **DFlash-2 Speculative Tree Decoding**: GPU-side top-k candidate selection, pairwise-scored multi-hop speculative trees, hybrid suffix lookup, deferred O(1) non-aliasing KV compaction, and unbiased greedy and stochastic tree verification.
 - **Persistent RadixAttention Prefix Cache (RAM + NVMe SSD)**: Block-hashed prefix tree (`64`-token blocks) with `5.5×` global-only RAM compression outside the sliding window and leaf-first LRU eviction — delivering up to **`311×` TTFT speedup** at 32K context inside 1 GB RAM.
-- **Memory-Safe & Watchdog-Guarded**: `#![forbid(unsafe_code)]` across the CLI and format loaders (`Safetensors`, `GGUF v3`), bounds-checked zero-copy `mmap`, strict sequence and buffer bounds validation, and a hard GPU working-set budget guard.
+- **OpenAI-Compatible Local HTTP Server**: Built-in zero-dependency `aether serve` exposing `/v1/chat/completions` (streaming SSE, reasoning/content split, tool calling), `/v1/completions`, `/v1/models`, and `/health`, backed automatically by persistent RadixAttention prefix caching.
+- **Memory-Safe & Watchdog-Guarded**: `#![forbid(unsafe_code)]` across the CLI, HTTP server, and format loaders (`Safetensors`, `GGUF v3`), bounds-checked zero-copy `mmap`, strict sequence and buffer bounds validation, and a hard GPU working-set budget guard.
 
 ---
 
@@ -90,7 +91,7 @@ aether/
 │   │       └── models/
 │   │           ├── muse_glimmer.rs  # Muse-Glimmer-1.5-30B target runtime
 │   │           └── dflash2.rs       # DFlash-2 speculative drafter
-│   └── aether-cli/             # Native CLI (`info`, `inspect`, `run`, `bench`, `bench-jsonl`, `bakeoff`)
+│   └── aether-cli/             # Native CLI & OpenAI-compatible HTTP server (`serve`, `run`, `info`, `inspect`, `bench`, `bakeoff`)
 └── metal/
     ├── runtime/                # Minimal Objective-C++ Metal 4.1 execution runtime (MTL4CommandBuffer,
     │                           # residency sets, atomic GPU memory budget watchdog)
@@ -110,7 +111,7 @@ aether/
 
 ### Prerequisites
 
-- Apple Silicon Mac with **Metal 4.1** support (`macOS` + Xcode Command Line Tools)
+- Apple Silicon Mac with **Metal 4.1** support (`macOS` + Xcode with Metal Toolchain: `xcodebuild -downloadComponent MetalToolchain`)
 - [Rust](https://rustup.rs/) (`edition = 2024`)
 - `cmake` and `ninja` (`brew install cmake ninja`)
 
@@ -126,6 +127,36 @@ cargo test --release
 ```
 
 ### Usage
+
+#### Start the OpenAI-Compatible API Server
+```bash
+./target/release/aether serve \
+  --model /path/to/Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit \
+  --draft /path/to/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit \
+  --port 8000 \
+  --max-seq 32768
+```
+
+RadixAttention prefix caching is enabled by default in `aether serve` (add `--prefix-cache-dir ~/.cache/aether-radix` for NVMe persistence across restarts, `--api-key <token>` or `AETHER_API_KEY` for Bearer auth, and `--no-prefix-cache` to disable).
+
+Supported endpoints:
+- `GET  /health`
+- `GET  /v1/models`
+- `POST /v1/chat/completions` (streaming SSE & non-streaming, `reasoning_content` / `content` separation, OpenAI `tools` & `tool_calls`, `usage` & `timings`)
+- `POST /v1/completions` (streaming SSE & non-streaming)
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit",
+    "messages": [{"role": "user", "content": "Explain FlashAttention in two sentences."}],
+    "max_tokens": 256,
+    "temperature": 0.0,
+    "reasoning_effort": "low",
+    "stream": true
+  }'
+```
 
 #### Device Info & Bandwidth Check
 ```bash

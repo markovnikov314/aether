@@ -77,11 +77,13 @@ pub struct RunMetrics {
     pub draft_sec: f64,
     pub peak_gpu_gb: f64,
     pub active_gpu_gb: f64,
+    pub hit_eos: bool,
+    pub stopped_by_callback: bool,
     pub output_ids: Vec<i32>,
     pub output_text: String,
 }
 
-fn make_radix_cache(
+pub fn make_radix_cache(
     model: &MuseGlimmerModel,
     drafter: &Option<DFlash2Drafter>,
     ram_mb: usize,
@@ -122,7 +124,7 @@ fn format_muse_prompt(user_prompt: &str) -> String {
 
 /// Build the compact ASCII + Math/Punctuation/Greek/Special subset for DraftVocabulary (~126K / 202K rows!).
 /// Excludes 11K unused Latin-1 accented words while keeping 100% English/code/math/reasoning coverage.
-fn build_latin_draft_vocab_ids(tokenizer: &Tokenizer, vocab_size: usize) -> Vec<i32> {
+pub fn build_latin_draft_vocab_ids(tokenizer: &Tokenizer, vocab_size: usize) -> Vec<i32> {
     let mut ids = Vec::with_capacity((vocab_size * 2) / 3);
     for id in 0..vocab_size {
         if id >= 200_000 {
@@ -157,10 +159,46 @@ fn build_latin_draft_vocab_ids(tokenizer: &Tokenizer, vocab_size: usize) -> Vec<
     ids
 }
 
-/// Execute ONE generation turn on an already-loaded `MuseGlimmerModel` (+ optional `DFlash2Drafter`).
+/// Incremental O(1) UTF-8-safe token decoder so multi-byte characters split across BPE tokens
+/// never emit replacement glyphs during live streaming.
+struct IncrementalDecoder {
+    pending: Vec<u32>,
+}
+
+impl IncrementalDecoder {
+    fn new() -> Self {
+        Self { pending: Vec::with_capacity(4) }
+    }
+
+    fn push(&mut self, tokenizer: &Tokenizer, tok: i32) -> Option<String> {
+        if tok < 0 {
+            return None;
+        }
+        self.pending.push(tok as u32);
+        if let Ok(s) = tokenizer.decode(&self.pending, false) {
+            if !s.contains('\u{FFFD}') || self.pending.len() >= 4 {
+                self.pending.clear();
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn flush(&mut self, tokenizer: &Tokenizer) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let s = tokenizer.decode(&self.pending, false).ok();
+        self.pending.clear();
+        s
+    }
+}
+
+/// Execute ONE generation turn on an already-loaded `MuseGlimmerModel` (+ optional `DFlash2Drafter`)
+/// with a streaming token callback (`on_token(tok_id, utf8_piece) -> keep_going`).
 /// Supports optional Persistent RadixAttention Prefix Caching (RAM LRU + NVMe SSD)!
 #[allow(clippy::too_many_arguments)]
-fn generate_one(
+pub fn generate_stream<F>(
     model: &mut MuseGlimmerModel,
     drafter: &mut Option<DFlash2Drafter>,
     radix: &mut Option<RadixPrefixCache>,
@@ -169,8 +207,11 @@ fn generate_one(
     max_tokens: usize,
     sp: &SamplingParams,
     opts: DecodeOpts,
-    stream_stdout: bool,
-) -> Result<RunMetrics, Box<dyn std::error::Error>> {
+    mut on_token: F,
+) -> Result<RunMetrics, Box<dyn std::error::Error>>
+where
+    F: FnMut(i32, &str) -> bool,
+{
     if prompt_ids.is_empty() {
         return Err("prompt produced zero tokens".into());
     }
@@ -294,6 +335,8 @@ fn generate_one(
             draft_sec: 0.0,
             peak_gpu_gb: mem.peak_bytes as f64 / 1e9,
             active_gpu_gb: mem.active_bytes as f64 / 1e9,
+            hit_eos: false,
+            stopped_by_callback: false,
             output_ids,
             output_text: String::new(),
         });
@@ -318,11 +361,16 @@ fn generate_one(
         first_tok
     };
 
+    let mut inc_dec = IncrementalDecoder::new();
+    let mut hit_eos = is_eos(first_emit);
+    let mut stopped_by_callback = false;
+
     output_ids.push(first_emit);
-    if stream_stdout {
-        if let Ok(s) = tokenizer.decode(&[first_emit as u32], false) {
-            print!("{s}");
-            let _ = std::io::stdout().flush();
+    if !hit_eos {
+        if let Some(piece) = inc_dec.push(tokenizer, first_emit) {
+            if !on_token(first_emit, &piece) {
+                stopped_by_callback = true;
+            }
         }
     }
 
@@ -352,12 +400,13 @@ fn generate_one(
     };
 
     let t_dec = Instant::now();
+    if !stopped_by_callback && !hit_eos {
     if let Some(d) = drafter.as_mut() {
         let mut anchor = first_emit;
         let mut pending_nodes: Vec<usize> = Vec::new();
         let mut skipped_captures: Vec<u8> = Vec::new();
 
-        while output_ids.len() < max_tokens && !is_eos(anchor) {
+        while output_ids.len() < max_tokens && !is_eos(anchor) && !stopped_by_callback {
             let kv_room = model.max_seq().saturating_sub(model.kv_offset());
             if kv_room < 2 {
                 break;
@@ -469,16 +518,18 @@ fn generate_one(
                 if radix.is_some() {
                     stream_tokens.push(tok);
                 }
-                if stream_stdout {
-                    if let Ok(s) = tokenizer.decode(&[tok as u32], false) {
-                        print!("{s}");
-                        let _ = std::io::stdout().flush();
-                    }
-                }
                 anchor = tok;
                 if is_eos(tok) {
+                    hit_eos = true;
                     stop = true;
                     break;
+                }
+                if let Some(piece) = inc_dec.push(tokenizer, tok) {
+                    if !on_token(tok, &piece) {
+                        stopped_by_callback = true;
+                        stop = true;
+                        break;
+                    }
                 }
             }
             // Snapshot finalized 64-token decode blocks while 100% live in the 2560-slot ring buffers!
@@ -533,7 +584,7 @@ fn generate_one(
         }
     } else {
         let mut cur = first_emit;
-        while output_ids.len() < max_tokens && !is_eos(cur) && model.kv_offset() < model.max_seq() {
+        while output_ids.len() < max_tokens && !is_eos(cur) && !stopped_by_callback && model.kv_offset() < model.max_seq() {
             let tv0 = Instant::now();
             let (next_tok, _) = model.decode_one(cur, false)?;
             let emit = if sp.temperature > 0.0 {
@@ -572,19 +623,28 @@ fn generate_one(
                     }
                 }
             }
-            if stream_stdout {
-                if let Ok(s) = tokenizer.decode(&[emit as u32], false) {
-                    print!("{s}");
-                    let _ = std::io::stdout().flush();
+            if is_eos(emit) {
+                hit_eos = true;
+                break;
+            }
+            if let Some(piece) = inc_dec.push(tokenizer, emit) {
+                if !on_token(emit, &piece) {
+                    stopped_by_callback = true;
+                    break;
                 }
             }
             cur = emit;
         }
     }
-    let decode_sec = t_dec.elapsed().as_secs_f64();
-    if stream_stdout {
-        println!();
     }
+    if !stopped_by_callback {
+        if let Some(tail) = inc_dec.flush(tokenizer) {
+            if !tail.is_empty() {
+                let _ = on_token(0, &tail);
+            }
+        }
+    }
+    let decode_sec = t_dec.elapsed().as_secs_f64();
 
     let u32_ids: Vec<u32> = output_ids.iter().map(|&x| x as u32).collect();
     let output_text = tokenizer.decode(&u32_ids, false).unwrap_or_default();
@@ -605,9 +665,47 @@ fn generate_one(
         draft_sec,
         peak_gpu_gb: mem.peak_bytes as f64 / 1e9,
         active_gpu_gb: mem.active_bytes as f64 / 1e9,
+        hit_eos,
+        stopped_by_callback,
         output_ids,
         output_text,
     })
+}
+
+/// Convenience wrapper for CLI single-turn runs with optional stdout streaming.
+#[allow(clippy::too_many_arguments)]
+fn generate_one(
+    model: &mut MuseGlimmerModel,
+    drafter: &mut Option<DFlash2Drafter>,
+    radix: &mut Option<RadixPrefixCache>,
+    tokenizer: &Tokenizer,
+    prompt_ids: &[i32],
+    max_tokens: usize,
+    sp: &SamplingParams,
+    opts: DecodeOpts,
+    stream_stdout: bool,
+) -> Result<RunMetrics, Box<dyn std::error::Error>> {
+    let m = generate_stream(
+        model,
+        drafter,
+        radix,
+        tokenizer,
+        prompt_ids,
+        max_tokens,
+        sp,
+        opts,
+        |_tok, piece| {
+            if stream_stdout {
+                print!("{piece}");
+                let _ = std::io::stdout().flush();
+            }
+            true
+        },
+    )?;
+    if stream_stdout {
+        println!();
+    }
+    Ok(m)
 }
 
 pub fn run_muse_glimmer(cfg: &RunConfig) -> Result<RunMetrics, Box<dyn std::error::Error>> {
